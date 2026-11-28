@@ -1815,7 +1815,15 @@ class TestAuditInfraRegressions(unittest.TestCase):
             os.makedirs(os.path.join(invalid, "only_dir"))
             self.assertIsNone(installer._locate_extracted_engine_root(invalid))
 
-            # 2. _rmtree_safe clears read-only files cleanly.
+            ambiguous = os.path.join(tmp, "ambiguous")
+            for sub in ("pkg_a", "pkg_b"):
+                os.makedirs(os.path.join(ambiguous, sub, "runtime"))
+                open(os.path.join(ambiguous, sub, "api.py"), "w", encoding="utf-8").close()
+                open(os.path.join(ambiguous, sub, "runtime", "python.exe"), "wb").close()
+            self.assertIsNone(installer._locate_extracted_engine_root(ambiguous))
+
+            # 2. _rmtree_safe clears read-only files cleanly and still retries brief locks
+            #    even when ignore_errors=True.
             ro_dir = os.path.join(tmp, "ro_tree")
             os.makedirs(ro_dir)
             ro_file = os.path.join(ro_dir, "readonly.txt")
@@ -1824,6 +1832,35 @@ class TestAuditInfraRegressions(unittest.TestCase):
             os.chmod(ro_file, stat.S_IREAD)
             installer._rmtree_safe(ro_dir)
             self.assertFalse(os.path.exists(ro_dir))
+
+            retry_rm_dir = os.path.join(tmp, "retry_rm_tree")
+            os.makedirs(retry_rm_dir)
+            busy_file = os.path.join(retry_rm_dir, "busy.dll")
+            with open(busy_file, "wb") as fh:
+                fh.write(b"MZ")
+            real_rmtree = shutil.rmtree
+            rm_calls = {"n": 0}
+
+            def flaky_rmtree(target, **kwargs):
+                rm_calls["n"] += 1
+                if rm_calls["n"] == 1:
+                    cb = kwargs.get("onexc") or kwargs.get("onerror")
+                    err = PermissionError(13, "Access is denied", busy_file, 5)
+                    def _failing_unlink(_p):
+                        raise err
+                    if cb is not None:
+                        exc_arg = err if "onexc" in kwargs else (type(err), err, None)
+                        cb(_failing_unlink, busy_file, exc_arg)
+                    return
+                return real_rmtree(target, **kwargs)
+
+            with (
+                mock.patch("mambotts.infra.installer.shutil.rmtree", side_effect=flaky_rmtree),
+                mock.patch("mambotts.infra.installer.time.sleep"),
+            ):
+                installer._rmtree_safe(retry_rm_dir, ignore_errors=True, retries=3)
+            self.assertEqual(rm_calls["n"], 2)
+            self.assertFalse(os.path.exists(retry_rm_dir))
 
             # 3. _move_dir_with_retry recovers from transient PermissionError (WinError 5)
             #    and respects cancellation during wait.

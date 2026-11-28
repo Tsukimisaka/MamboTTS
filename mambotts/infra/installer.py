@@ -681,25 +681,34 @@ def _rmtree_safe(path: str, *, ignore_errors: bool = False, retries: int = 3) ->
     if not os.path.exists(path):
         return
 
-    def _handle_readonly(func, target, _exc_info):
-        try:
-            os.chmod(target, stat.S_IWRITE)
-            func(target)
-        except OSError:
-            if not ignore_errors:
-                raise
-
     attempts = max(1, int(retries))
     last_err: OSError | None = None
     for attempt in range(attempts):
+        is_last = attempt == attempts - 1
+
+        def _handle_readonly(func, target, _exc):
+            try:
+                os.chmod(target, stat.S_IWRITE)
+                func(target)
+            except FileNotFoundError:
+                return
+            except OSError:
+                if not (ignore_errors and is_last):
+                    raise
+
+        rm_kw = (
+            {"onexc": _handle_readonly}
+            if sys.version_info >= (3, 12)
+            else {"onerror": _handle_readonly}
+        )
         try:
-            shutil.rmtree(path, onerror=_handle_readonly)
+            shutil.rmtree(path, **rm_kw)
             return
         except FileNotFoundError:
             return
         except OSError as exc:
             last_err = exc
-            if attempt < attempts - 1 and _is_transient_dir_lock(exc):
+            if not is_last and _is_transient_dir_lock(exc):
                 time.sleep(0.3 * (attempt + 1))
                 continue
             break
